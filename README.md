@@ -10,6 +10,7 @@ across network environments (home, work, offline).
 * **SSH key injection** — host public key added to the VM for passwordless login.
 * **Host terminfo sync** — installs the host `$TERM` in the VM (fixes Ghostty etc.).
 * **Host DNS** — VM resolves through the host resolver (follows host VPN DNS).
+* **Clock kept right after host suspend** — chrony may step the clock on any update (`makestep 1 -1`), so a VM resumed hours behind catches up within minutes. The `clock` provisioner runs on every boot; to fix a running VM now: `vagrant provision <name> --provision-with clock`.
 * **Dotfiles via chezmoi (optional)** — applies the host's dotfiles checkout (read-only share, no token in the VM).
 * **AI CLIs preinstalled** — Antigravity (`agy`), Claude Code (`claude`), Codex (`codex`).
 

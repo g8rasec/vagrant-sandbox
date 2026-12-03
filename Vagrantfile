@@ -60,6 +60,17 @@ def read_ssh_key(filename, is_public = false)
   end
 end
 
+# The host's known_hosts entries for github.com (ssh-keygen -F also finds hashed ones),
+# so Git over the forwarded agent works in the VM. Nothing else from that file is copied.
+def read_github_known_hosts
+  path = File.expand_path("~/.ssh/known_hosts")
+  return "" unless File.exist?(path)
+  out = IO.popen(["ssh-keygen", "-F", "github.com", "-f", path], err: File::NULL, &:read)
+  out.lines.reject { |l| l.start_with?("#") || l.strip.empty? }.join
+rescue StandardError
+  ""
+end
+
 # Detect the network interface matching the prefix
 def detect_interface
   puts "Detecting network interface..."
@@ -82,6 +93,10 @@ HOSTNAME  = "vm-" + BOX_TAG unless defined?(HOSTNAME)
 VM_NAME   = ("vm-" + BOX_TAG + "-" + PROJECT).upcase
 
 VM_SSH_PUB_KEY  = read_ssh_key(SSH_KEY_FILENAME, true)
+GITHUB_KNOWN_HOSTS = read_github_known_hosts
+GITHUB_KNOWN_HOSTS_MODE = if GITHUB_KNOWN_HOSTS.empty? then "none in ~/.ssh/known_hosts: Git over SSH in the VM will refuse github.com"
+                          else "#{GITHUB_KNOWN_HOSTS.lines.size} from ~/.ssh/known_hosts"
+                          end
 
 DOTFILES_HOST_DIR = File.expand_path(DOTFILES_SOURCE)
 DOTFILES_FROM_HOST = USE_DOTFILES && File.directory?(File.join(DOTFILES_HOST_DIR, ".git"))
@@ -168,6 +183,7 @@ puts "  USERNAME:         #{USERNAME}"
 puts "  PASSWORD:         #{PASSWORD}"
 puts "  NETWORK_MODE:     #{NETWORK_MODE}"
 puts "  DOTFILES:         #{DOTFILES_MODE}"
+puts "  GITHUB_HOST_KEYS: #{GITHUB_KNOWN_HOSTS_MODE}"
 puts "  APT_MIRROR:       #{APT_MIRROR.empty? ? "box default" : APT_MIRROR}"
 if NETWORK_MODE.start_with?("public")
   puts "  INTERFACE_PREFIX: #{NETWORK_INTERFACE_PREFIX}"
@@ -337,6 +353,23 @@ Vagrant.configure("2") do |config|
       chown -R #{USERNAME}:#{USERNAME} /home/#{USERNAME}/.ssh
     fi
 
+    # GitHub host keys, copied from the host's known_hosts into #{USERNAME}'s only
+    # (see read_github_known_hosts): Git over the forwarded agent needs them.
+    if [ -n "#{GITHUB_KNOWN_HOSTS.strip.empty? ? '' : 'yes'}" ]; then
+      USER_KNOWN_HOSTS=/home/#{USERNAME}/.ssh/known_hosts
+      mkdir -p /home/#{USERNAME}/.ssh
+      touch "$USER_KNOWN_HOSTS"
+      while read -r line; do
+        grep -qxF "$line" "$USER_KNOWN_HOSTS" || echo "$line" >> "$USER_KNOWN_HOSTS"
+      done <<'KNOWN_HOSTS'
+#{GITHUB_KNOWN_HOSTS}KNOWN_HOSTS
+      chmod 700 /home/#{USERNAME}/.ssh
+      chmod 600 "$USER_KNOWN_HOSTS"
+      chown -R #{USERNAME}:#{USERNAME} /home/#{USERNAME}/.ssh
+    else
+      echo "WARNING: no github.com entry in the host's ~/.ssh/known_hosts; run 'ssh -T git@github.com' on the host once."
+    fi
+
     # 5. Apply Dotfiles (chezmoi), optional
     if [ "#{DOTFILES_FROM_HOST}" != "true" ]; then
       echo "Dotfiles: #{DOTFILES_MODE}."
@@ -440,6 +473,29 @@ Vagrant.configure("2") do |config|
         echo "WARNING: failed to remount $REPOS_MOUNT (target busy?) — leave any shell whose cwd is inside it and re-run 'vagrant provision --provision-with fix-repos-ownership'." >&2
       fi
     fi
+  SHELL
+
+  # Clock fix — runs on EVERY boot, not just --provision.
+  #
+  # When the host suspends with a VM running, the VM's clock resumes from where it
+  # stopped and ends up hours behind. chrony sees it, but Ubuntu's default
+  # "makestep 1 3" only lets it step the clock in its first three updates after
+  # start; later it can only slew, which takes more than a day for a few hours.
+  # A clock that far off breaks token expiry checks, TLS and package downloads.
+  # "makestep 1 -1" steps whenever the offset passes 1 s, on any update.
+  # run: "always" brings it to VMs created before this provisioner existed.
+  # Undo: sudo rm /etc/chrony/conf.d/10-vm-clock.conf && sudo systemctl restart chrony
+  config.vm.provision "clock", type: "shell", run: "always", inline: <<-SHELL
+    command -v chronyc >/dev/null || { echo "chrony not installed: clock fix skipped" >&2; exit 0; }
+    cat > /etc/chrony/conf.d/10-vm-clock.conf <<'EOF'
+# Written by the Vagrant "clock" provisioner: step the clock on any update when it
+# is more than 1 s off (a VM falls behind when the host suspends it).
+makestep 1 -1
+EOF
+    systemctl restart chrony
+    # Step right away instead of waiting for the next update.
+    for i in 1 2 3 4 5 6; do chronyc -a makestep >/dev/null 2>&1 && chronyc waitsync 1 1 >/dev/null 2>&1 && break; sleep 5; done
+    echo "clock: $(date -u '+%F %T UTC'), $(chronyc tracking | awk -F': ' '/System time/ {print $2}')"
   SHELL
 end
 
