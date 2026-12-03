@@ -257,9 +257,8 @@ needed here.
 the host and it shows up in the VM at `~/repos/vagrant-sandbox/shared` (through
 the `~/repos` share), and the other way around.
 
-Nothing in the folder is versioned, not even a placeholder: the whole folder is
-gitignored, so nothing dropped there reaches this public repo, and the
-`Vagrantfile` creates it when it is missing. Clear it when the transfer is done.
+The folder is versioned empty: everything inside it is gitignored, so nothing
+dropped there reaches this public repo. Clear it when the transfer is done.
 
 ```bash
 cp ~/Downloads/report.pdf ~/repos/vagrant-sandbox/shared/   # on the host
