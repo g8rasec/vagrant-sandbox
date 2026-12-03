@@ -16,6 +16,6 @@ Thumbs.db
 *.swp
 *.swo
 
-# Transfer folder (README "Moving files to the VM"): never versioned, not even a placeholder; the
-# Vagrantfile creates it when missing.
-shared/
+# Transfer folder (README "Moving files to the VM"): versioned empty, contents never
+shared/*
+!shared/.gitkeep
