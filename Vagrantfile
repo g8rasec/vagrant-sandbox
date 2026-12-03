@@ -119,6 +119,10 @@ GATEWAY_NETWORK = if NETWORK_MODE.start_with?("public")
 # the guest. Without this, SSH clients using a TERM the guest doesn't know
 # about (e.g. xterm-ghostty on older distros) get garbled/duplicated input,
 # because cursor-control sequences from the shell prompt can't be resolved.
+# Transfer folder between the host and the VMs (README "Moving files to the VM"). Nothing in it is ever
+# versioned, not even a placeholder, so it is created here when missing.
+FileUtils.mkdir_p("#{__dir__}/shared")
+
 HOST_TERM = ENV["TERM"]
 HOST_TERMINFO_PATH = "#{__dir__}/.vagrant/host-terminfo.terminfo"
 
