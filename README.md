@@ -165,6 +165,8 @@ MACHINES = {
 | `display_name` | Vagrant default |
 | `cpus` / `memory` / `disk` | `CPUs` / `MEMORY` / `DISK_SIZE` |
 | `autostart` | `false`: a bare `vagrant up` starts nothing |
+| `folders` | `{ "~/repos" => "rw" }`: the host folders the VM sees |
+| `dotfiles` | `true` (when `USE_DOTFILES` is on); `false` for a plain VM |
 
 ```bash
 vagrant status                 # every VM and its state
@@ -173,6 +175,38 @@ vagrant halt app-a             # stops it, keeps its disk
 vagrant ssh app-b              # or: ssh user@192.168.56.12
 vagrant destroy app-b          # deletes that VM and its disk
 ```
+
+### Choosing the folders a VM sees
+
+By default a VM sees the whole `~/repos`, writable. That is convenient for a
+trusted VM, but code running in it can change any repo on the host, including
+`.git/hooks` and `.git/config`, which run commands **on the host** at the next
+`git`. For a VM that runs code you don't fully trust, list only what it needs:
+
+```ruby
+"app-c" => {
+  ip: "192.168.56.13",
+  folders: { "~/repos/app-c" => "ro", "~/repos/shared-docs" => "ro" },
+  dotfiles: false,
+},
+```
+
+| Value | Effect |
+| :--- | :--- |
+| `"ro"` | Read-only in VirtualBox itself: root in the VM can't write either |
+| `"rw"` | A normal Vagrant share |
+| `folders: {}` | Nothing shared |
+
+Each folder keeps its path under the home (`~/repos/app-c` on both sides), must
+be inside the host's home and can't contain another one of the list. A
+read-only folder still shows everything in it, ignored files such as `.env`
+included. To work on the code, clone it to the VM's disk:
+`git clone ~/repos/app-c ~/work/app-c`.
+
+After changing the list, run `vagrant reload <name>`. If the VM was rebooted
+from inside, mount the read-only ones again with
+`vagrant provision <name> --provision-with readonly-folders`. To undo, remove
+the options and reload.
 
 A recreated VM has a new SSH host key, and `ssh` refuses it ("REMOTE HOST
 IDENTIFICATION HAS CHANGED"). Drop the old one after a `destroy`:

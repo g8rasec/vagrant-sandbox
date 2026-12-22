@@ -148,12 +148,38 @@ end
 #     "app-b" => { ip: "192.168.56.12", cpus: 4, hostname: "my-app-b" },
 #   }
 #
-# Options: ip, hostname, display_name, cpus, memory, disk, autostart.
+# Options: ip, hostname, display_name, cpus, memory, disk, autostart, folders,
+# dotfiles. `folders` says which host folders the VM sees, and how:
+#
+#   "app-c" => { ip: "192.168.56.13", folders: { "~/repos/app-c" => "ro" }, dotfiles: false },
+#
+# "rw" is a normal Vagrant share. "ro" is enforced by VirtualBox on the host, so
+# not even root in the VM can write to it. {} shares nothing.
+DEFAULT_FOLDERS = { "~/repos" => "rw" }
 MACHINES = { VM_NAME => {} } unless defined?(MACHINES)
 MULTI_MACHINE = !(MACHINES.size == 1 && MACHINES.key?(VM_NAME))
 
+# Each folder keeps its path relative to the home, on the host and in the VM.
+def machine_folders(name, folders)
+  home = File.expand_path("~")
+  list = folders.map do |path, mode|
+    host = File.expand_path(path)
+    label = "MACHINES[#{name.inspect}] folders #{path.inspect}"
+    raise "#{label}: use \"ro\" or \"rw\", not #{mode.inspect}" unless %w[ro rw].include?(mode)
+    raise "#{label}: must be a folder inside #{home}" unless host.start_with?("#{home}/")
+    raise "#{label}: not found on the host" unless File.directory?(host)
+    raise "#{label}: spaces and quotes are not supported" if host.match?(/[\s'"\\]/)
+
+    { host: host, guest: host.sub(home, "/home/#{USERNAME}"), mode: mode }
+  end
+  list.permutation(2) do |a, b|
+    raise "MACHINES[#{name.inspect}]: #{b[:host]} is inside #{a[:host]}" if "#{b[:host]}/".start_with?("#{a[:host]}/")
+  end
+  list
+end
+
 def machine_settings(name, opts)
-  unknown = opts.keys - %i[ip hostname display_name cpus memory disk autostart]
+  unknown = opts.keys - %i[ip hostname display_name cpus memory disk autostart folders dotfiles]
   raise "MACHINES[#{name.inspect}]: unknown option(s) #{unknown.join(', ')}" unless unknown.empty?
 
   {
@@ -166,6 +192,8 @@ def machine_settings(name, opts)
     disk:         opts.fetch(:disk, DISK_SIZE),
     # With several VMs, a bare `vagrant up` starts none: name the one you want
     autostart:    opts.fetch(:autostart, !MULTI_MACHINE),
+    folders:      machine_folders(name, opts.fetch(:folders, DEFAULT_FOLDERS)),
+    dotfiles:     DOTFILES_FROM_HOST && opts.fetch(:dotfiles, true),
   }
 end
 
@@ -193,6 +221,8 @@ MACHINE_SETTINGS.each do |name, m|
   ip = NETWORK_MODE == "public_dhcp" ? "DHCP (Dynamic)" : m[:ip]
   puts "  #{name}: #{ip}, hostname #{m[:hostname]}, #{m[:cpus]} CPUs, #{m[:memory]} MB, disk #{m[:disk]}" \
        "#{m[:autostart] ? '' : ', starts only by name'}"
+  shares = m[:folders].map { |f| "#{f[:host]} (#{f[:mode]})" }
+  puts "    folders: #{shares.empty? ? 'none' : shares.join(', ')}; dotfiles: #{m[:dotfiles] ? 'on' : 'off'}"
 end
 puts "=============================================================================="
 
@@ -210,8 +240,8 @@ Vagrant.configure("2") do |config|
       host.vm.hostname = m[:hostname]
       host.vm.disk :disk, size: m[:disk], primary: true
 
-      # Share the host's ~/repos into the VM for repos cloned (and pushed) from the
-      # host via SSH. Git network access for these repos never happens inside the
+      # Share host folders (~/repos unless the machine says otherwise), for repos
+      # cloned (and pushed) from the host via SSH. Git network access for these repos never happens inside the
       # VM itself — only the resulting working tree is visible here.
       #
       # uid/gid=1000: placeholder only. Synced folders are mounted before the
@@ -223,11 +253,16 @@ Vagrant.configure("2") do |config|
       # ever runs, so USERNAME can land on 1002 or higher. The provisioner
       # below detects the real UID/GID after creating USERNAME and remounts
       # this share with the correct values.
-      host.vm.synced_folder "~/repos", "/home/#{USERNAME}/repos", create: true, mount_options: ["uid=1000", "gid=1000"]
+      writable, readonly = m[:folders].partition { |f| f[:mode] == "rw" }
+      writable.each do |f|
+        host.vm.synced_folder f[:host], f[:guest], create: true, mount_options: ["uid=1000", "gid=1000"]
+      end
+      # Vagrant's own default share exposes this folder, writable: only the listed ones count.
+      host.vm.synced_folder ".", "/vagrant", disabled: true
 
     # The host's dotfiles checkout, read-only: chezmoi applies it, nothing is cloned.
     # Mounted outside the home, which does not exist yet; the provisioner links it into place.
-    if DOTFILES_FROM_HOST
+    if m[:dotfiles]
       host.vm.synced_folder DOTFILES_HOST_DIR, DOTFILES_MOUNT, mount_options: ["ro", "dmode=755", "fmode=644"]
     end
 
@@ -252,6 +287,70 @@ Vagrant.configure("2") do |config|
         vb.name   = m[:display_name] if m[:display_name]
         vb.memory = m[:memory]
         vb.cpus   = m[:cpus]
+        # Vagrant can only ask the guest to mount "ro", which root there can undo. These
+        # shares are read-only in VirtualBox itself. Transient: they need a running VM and
+        # vanish at power off, so a changed list leaves nothing behind for the next boot.
+        readonly.each_with_index do |f, i|
+          vb.customize "post-boot", ["sharedfolder", "add", :id, "--name", "readonly_#{i}",
+                                     "--hostpath", f[:host], "--readonly", "--transient"]
+        end
+      end
+
+      unless readonly.empty?
+        host.vm.provision "readonly-folders", type: "shell", run: "always", inline: <<-SHELL
+          set -eu
+          mount_readonly() {
+            if mountpoint -q "$2"; then return 0; fi
+            mkdir -p "$2"
+            # The folders on the way to the mount point belong to the user, not to root
+            parent=$(dirname "$2")
+            while [ "$parent" != "/home/#{USERNAME}" ]; do
+              mountpoint -q "$parent" || chown -h #{USERNAME}:#{USERNAME} "$parent"
+              parent=$(dirname "$parent")
+            done
+            mount -t vboxsf -o "ro,uid=$(id -u #{USERNAME}),gid=$(id -g #{USERNAME})" "$1" "$2"
+            echo "Mounted $2 (read-only)"
+          }
+          #{readonly.each_with_index.map { |f, i| "mount_readonly 'readonly_#{i}' '#{f[:guest]}'" }.join("\n          ")}
+        SHELL
+      end
+
+      # Repos synced-folder ownership fix — runs on EVERY boot, not just --provision.
+      #
+      # The synced_folder mount_options above use a static placeholder uid/gid=1000,
+      # since Vagrant mounts the share before USERNAME exists and the real UID/GID
+      # depends on which regular users the box already ships with (e.g. "vagrant",
+      # and cloud-init's default "ubuntu" user on official Canonical images) — so it
+      # isn't reliably 1000. Vagrant re-applies that placeholder on every `vagrant
+      # up`, which would lock USERNAME out of ~/repos until the next `--provision`.
+      # run: "always" makes a plain `vagrant up` enough.
+      unless writable.empty?
+        host.vm.provision "fix-repos-ownership", type: "shell", run: "always", inline: <<-SHELL
+          # Nothing to do until step 3 has created USERNAME. On first boot this
+          # provisioner runs after the main one, so the user already exists by then.
+          id #{USERNAME} &>/dev/null || exit 0
+
+          REAL_UID=$(id -u #{USERNAME})
+          REAL_GID=$(id -g #{USERNAME})
+          for REPOS_MOUNT in #{writable.map { |f| f[:guest] }.join(" ")}; do
+            # vboxsf never surfaces uid=/gid= in /proc/mounts (findmnt -o OPTIONS comes
+            # back empty for them), so read the mapped owner off the mount point itself.
+            CURRENT_UID=$(stat -c '%u' "$REPOS_MOUNT" 2>/dev/null || true)
+            if [ -n "$CURRENT_UID" ] && [ "$CURRENT_UID" != "$REAL_UID" ]; then
+              SHARE_NAME=$(awk -v mnt="$REPOS_MOUNT" '$2 == mnt {print $1}' /etc/fstab)
+              echo "Remounting $REPOS_MOUNT with uid=$REAL_UID,gid=$REAL_GID (was uid=$CURRENT_UID) for #{USERNAME}..."
+              # umount can fail with "target is busy" (e.g. a shell with its cwd inside
+              # $REPOS_MOUNT). Only rewrite fstab if the remount actually succeeded —
+              # otherwise fstab and the live mount end up out of sync, silently leaving
+              # #{USERNAME} locked out of $REPOS_MOUNT.
+              if sudo umount "$REPOS_MOUNT" && sudo mount -t vboxsf -o uid=$REAL_UID,gid=$REAL_GID "$SHARE_NAME" "$REPOS_MOUNT"; then
+                sudo sed -i -E "\\|$REPOS_MOUNT|s/uid=[0-9]+,gid=[0-9]+/uid=$REAL_UID,gid=$REAL_GID/" /etc/fstab
+              else
+                echo "WARNING: failed to remount $REPOS_MOUNT (target busy?) — leave any shell whose cwd is inside it and re-run 'vagrant provision --provision-with fix-repos-ownership'." >&2
+              fi
+            fi
+          done
+        SHELL
       end
     end
   end
@@ -371,8 +470,8 @@ Vagrant.configure("2") do |config|
     fi
 
     # 5. Apply Dotfiles (chezmoi), optional
-    if [ "#{DOTFILES_FROM_HOST}" != "true" ]; then
-      echo "Dotfiles: #{DOTFILES_MODE}."
+    if ! mountpoint -q "#{DOTFILES_MOUNT}"; then
+      echo "Dotfiles: not shared with this VM, skipped."
     else
       echo "Applying dotfiles via chezmoi..."
 
@@ -438,41 +537,6 @@ Vagrant.configure("2") do |config|
       echo "Codex CLI is already installed."
     fi
 
-  SHELL
-
-  # Repos synced-folder ownership fix — runs on EVERY boot, not just --provision.
-  #
-  # The synced_folder mount_options above use a static placeholder uid/gid=1000,
-  # since Vagrant mounts the share before USERNAME exists and the real UID/GID
-  # depends on which regular users the box already ships with (e.g. "vagrant",
-  # and cloud-init's default "ubuntu" user on official Canonical images) — so it
-  # isn't reliably 1000. Vagrant re-applies that placeholder on every `vagrant
-  # up`, which would lock USERNAME out of ~/repos until the next `--provision`.
-  # run: "always" makes a plain `vagrant up` enough.
-  config.vm.provision "fix-repos-ownership", type: "shell", run: "always", inline: <<-SHELL
-    # Nothing to do until step 3 has created USERNAME. On first boot this
-    # provisioner runs after the main one, so the user already exists by then.
-    id #{USERNAME} &>/dev/null || exit 0
-
-    REPOS_MOUNT="/home/#{USERNAME}/repos"
-    REAL_UID=$(id -u #{USERNAME})
-    REAL_GID=$(id -g #{USERNAME})
-    # vboxsf never surfaces uid=/gid= in /proc/mounts (findmnt -o OPTIONS comes
-    # back empty for them), so read the mapped owner off the mount point itself.
-    CURRENT_UID=$(stat -c '%u' "$REPOS_MOUNT" 2>/dev/null || true)
-    if [ -n "$CURRENT_UID" ] && [ "$CURRENT_UID" != "$REAL_UID" ]; then
-      SHARE_NAME=$(awk -v mnt="$REPOS_MOUNT" '$2 == mnt {print $1}' /etc/fstab)
-      echo "Remounting $REPOS_MOUNT with uid=$REAL_UID,gid=$REAL_GID (was uid=$CURRENT_UID) for #{USERNAME}..."
-      # umount can fail with "target is busy" (e.g. a shell with its cwd inside
-      # $REPOS_MOUNT). Only rewrite fstab if the remount actually succeeded —
-      # otherwise fstab and the live mount end up out of sync, silently leaving
-      # #{USERNAME} locked out of $REPOS_MOUNT.
-      if sudo umount "$REPOS_MOUNT" && sudo mount -t vboxsf -o uid=$REAL_UID,gid=$REAL_GID "$SHARE_NAME" "$REPOS_MOUNT"; then
-        sudo sed -i -E "\\|$REPOS_MOUNT|s/uid=[0-9]+,gid=[0-9]+/uid=$REAL_UID,gid=$REAL_GID/" /etc/fstab
-      else
-        echo "WARNING: failed to remount $REPOS_MOUNT (target busy?) — leave any shell whose cwd is inside it and re-run 'vagrant provision --provision-with fix-repos-ownership'." >&2
-      fi
-    fi
   SHELL
 
   # Clock fix — runs on EVERY boot, not just --provision.
