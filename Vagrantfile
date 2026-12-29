@@ -359,6 +359,9 @@ Vagrant.configure("2") do |config|
   config.vm.provider "virtualbox" do |vb|
     vb.customize ["modifyvm", :id, "--acpi", "on"]
     vb.customize ["modifyvm", :id, "--ioapic", "on"]
+    # The cloud image writes its boot messages to the first serial port and may never finish booting without one
+    vb.customize ["modifyvm", :id, "--uart1", "0x3F8", "4"]
+    vb.customize ["modifyvm", :id, "--uartmode1", "file", File::NULL]
     # Resolve DNS via the host resolver so the VM follows the host VPN DNS
     vb.customize ["modifyvm", :id, "--natdnshostresolver1", "on"]
   end
