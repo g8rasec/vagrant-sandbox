@@ -3,7 +3,8 @@
 # Run from the host: vagrant provision <name> --provision-with check-agents
 # No pipefail: a refused connection is the expected answer of some of the commands piped to grep below.
 set -u
-user=${1:?usage: check-agents.sh <user>}
+user=${1:?usage: check-agents.sh <user> [<allowed address>:<port>...]}
+shift
 uid=$(id -u "$user") || exit 1
 failed=0
 check() { # description command...
@@ -53,6 +54,12 @@ check "bubblewrap works" as_user bwrap --ro-bind / / --unshare-all true
 check "Node and Go answer, through mise" as_user zsh -c 'cd && node --version && npm --version && go version'
 check "the connectors of the Claude account are off" claude_connectors_off
 check "the connectors of the Codex account are off" codex_connectors_off
+for entry in "$@"; do
+  # Only what the option lists: the address answers on that port, and on no other.
+  check "of ${entry%:*}, only port ${entry##*:} is allowed" blocked "${entry%:*}" "$((${entry##*:} == 9 ? 10 : 9))"
+  as_user timeout 5 bash -c "</dev/tcp/${entry%:*}/${entry##*:}" 2>/dev/null ||
+    echo "warn  no answer from $entry (is the host's VPN on?)"
+done
 # The VM may be offline on purpose: this one only warns.
 as_user curl -fsS --max-time 15 -o /dev/null https://github.com || echo "warn  no internet access"
 if [ "$failed" = 0 ]; then echo "check-agents: isolated"; else echo "check-agents: NOT isolated, do not run agents here" >&2; fi
