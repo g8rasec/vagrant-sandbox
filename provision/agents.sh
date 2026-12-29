@@ -143,10 +143,17 @@ echo 'eval "$(/usr/local/bin/mise activate zsh)" # agents.sh' >>/etc/zsh/zshrc
 echo '[ -S "/run/user/$UID/docker.sock" ] && export DOCKER_HOST="unix:///run/user/$UID/docker.sock" # agents.sh' >>/etc/zsh/zshenv
 loginctl enable-linger "$user"
 for _ in $(seq 1 30); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
-as_user() { sudo -u "$user" XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"; }
+as_user() { sudo -H -u "$user" XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"; }
 as_user systemctl --user daemon-reload
 as_user systemctl --user enable -q docker.service
 as_user systemctl --user restart docker.service
+# DOCKER_HOST is enough for daily use. The named context is for scripts that ask which Docker to use; it does not
+# become the active one.
+if ! as_user docker context inspect rootless >/dev/null 2>&1; then
+  as_user docker context create rootless --description "Rootless Docker of this VM" \
+    --docker "host=unix:///run/user/$uid/docker.sock" >/dev/null
+fi
+
 # 7. The owner's accounts. Logging in brings the connectors of the account (mail, files, chat, cloud), which the
 # firewall can't tell from other internet access. Off here, along with messages to the owner's other sessions.
 # Remote Control stays available: the owner follows the work from another device. Only root changes these files,

@@ -256,7 +256,7 @@ flowchart LR
 | No way to root | The user has no `sudo`, and no account has a password |
 | No host, LAN or VPN | A firewall for regular users, containers included. Without it, `10.0.2.2` opens what the host serves on its own `localhost` |
 | No borrowed SSH keys | Agent forwarding is off in the VM's SSH server |
-| Docker without root | Rootless, one per user; ports from 80 up |
+| Docker without root | Rootless, one per user; ports from 80 up. Also a Docker context, `rootless`, for scripts that ask for one |
 | No connectors of your accounts | Mail, files, chat and cloud connectors that come with the Claude and Codex logins are off, in files only root changes. MCP servers added in the VM still work |
 
 It also installs `gh`, what the sandboxes of Claude Code and Codex need, and
