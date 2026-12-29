@@ -141,4 +141,22 @@ as_user() { sudo -u "$user" XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_AD
 as_user systemctl --user daemon-reload
 as_user systemctl --user enable -q docker.service
 as_user systemctl --user restart docker.service
+# 7. The owner's accounts. Logging in brings the connectors of the account (mail, files, chat, cloud), which the
+# firewall can't tell from other internet access. Off here, along with messages to the owner's other sessions.
+# Remote Control stays available: the owner follows the work from another device. Only root changes these files,
+# and the user's settings can't undo them.
+install -d -m 0755 /etc/claude-code /etc/codex
+cat >/etc/claude-code/managed-settings.json <<'CONF'
+{
+  "disableClaudeAiConnectors": true,
+  "permissions": {
+    "deny": ["RemoteTrigger", "ListAgents", "SendMessage"]
+  }
+}
+CONF
+cat >/etc/codex/requirements.toml <<'CONF'
+[features]
+apps = false
+CONF
+chmod 0644 /etc/claude-code/managed-settings.json /etc/codex/requirements.toml
 echo "agents: ready"

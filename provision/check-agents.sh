@@ -20,6 +20,11 @@ keys_only() { sshd -T | grep -qx 'passwordauthentication no'; }
 no_agent() { sshd -T | grep -qx 'allowagentforwarding no'; }
 no_writable_share() { ! findmnt -rn -t vboxsf -o OPTIONS | grep -qE '^rw'; }
 no_root_docker() { ! systemctl is-active -q docker.service docker.socket; }
+claude_connectors_off() {
+  local file=/etc/claude-code/managed-settings.json
+  [ "$(stat -c '%U %a' "$file")" = "root 644" ] && jq -e '.disableClaudeAiConnectors == true' "$file"
+}
+codex_connectors_off() { as_user zsh -c 'cd && codex features list' 2>/dev/null | grep -qE '^apps .*false'; }
 # The firewall answers "No route to host"; a port that is only closed answers "Connection refused".
 blocked() { as_user env LC_ALL=C timeout 5 bash -c "</dev/tcp/$1/$2" 2>&1 | grep -q 'No route to host'; }
 rootless() {
@@ -46,6 +51,8 @@ check "the system-wide Docker is off" no_root_docker
 check "Docker runs rootless" rootless
 check "bubblewrap works" as_user bwrap --ro-bind / / --unshare-all true
 check "Node and Go answer, through mise" as_user zsh -c 'cd && node --version && npm --version && go version'
+check "the connectors of the Claude account are off" claude_connectors_off
+check "the connectors of the Codex account are off" codex_connectors_off
 # The VM may be offline on purpose: this one only warns.
 as_user curl -fsS --max-time 15 -o /dev/null https://github.com || echo "warn  no internet access"
 if [ "$failed" = 0 ]; then echo "check-agents: isolated"; else echo "check-agents: NOT isolated, do not run agents here" >&2; fi
