@@ -165,6 +165,9 @@ MACHINES = {
 | `display_name` | Vagrant default |
 | `cpus` / `memory` / `disk` | `CPUs` / `MEMORY` / `DISK_SIZE` |
 | `autostart` | `false`: a bare `vagrant up` starts nothing |
+| `folders` | `{ "~/repos" => "rw" }`: the host folders the VM sees |
+| `dotfiles` | `true` (when `USE_DOTFILES` is on); `false` for a plain VM |
+| `agents` | `false`; `true` isolates the VM for [AI agents](#a-vm-for-ai-agents) |
 
 ```bash
 vagrant status                 # every VM and its state
@@ -173,6 +176,38 @@ vagrant halt app-a             # stops it, keeps its disk
 vagrant ssh app-b              # or: ssh user@192.168.56.12
 vagrant destroy app-b          # deletes that VM and its disk
 ```
+
+### Choosing the folders a VM sees
+
+By default a VM sees the whole `~/repos`, writable. That is convenient for a
+trusted VM, but code running in it can change any repo on the host, including
+`.git/hooks` and `.git/config`, which run commands **on the host** at the next
+`git`. For a VM that runs code you don't fully trust, list only what it needs:
+
+```ruby
+"app-c" => {
+  ip: "192.168.56.13",
+  folders: { "~/repos/app-c" => "ro", "~/repos/shared-docs" => "ro" },
+  dotfiles: false,
+},
+```
+
+| Value | Effect |
+| :--- | :--- |
+| `"ro"` | Read-only in VirtualBox itself: root in the VM can't write either |
+| `"rw"` | A normal Vagrant share |
+| `folders: {}` | Nothing shared |
+
+Each folder keeps its path under the home (`~/repos/app-c` on both sides), must
+be inside the host's home and can't contain another one of the list. A
+read-only folder still shows everything in it, ignored files such as `.env`
+included. To work on the code, clone it to the VM's disk:
+`git clone ~/repos/app-c ~/work/app-c`.
+
+After changing the list, run `vagrant reload <name>`. If the VM was rebooted
+from inside, mount the read-only ones again with
+`vagrant provision <name> --provision-with readonly-folders`. To undo, remove
+the options and reload.
 
 A recreated VM has a new SSH host key, and `ssh` refuses it ("REMOTE HOST
 IDENTIFICATION HAS CHANGED"). Drop the old one after a `destroy`:
@@ -196,6 +231,59 @@ vagrant status                 # app-a: running (or poweroff)
 `MACHINES` from `Vagrantfile.local` and rename the folder of the VM you keep
 back to its `VM_NAME`
 (`mv .vagrant/machines/app-a .vagrant/machines/VM-UBUNTU-26-04-DEV-PROJECT`).
+
+### A VM for AI agents
+
+An agent can make a mistake or be tricked by something it reads. `agents: true`
+limits what it reaches when that happens:
+
+```ruby
+"agents-vm" => { ip: "192.168.56.14", memory: "6144", agents: true },
+```
+
+```mermaid
+flowchart LR
+  H["Host"] -- "SSH, key only" --> V["VM: agents, code, rootless Docker"]
+  V -- "allowed" --> I["Internet"]
+  V -. "refused" .-> P["Host and private networks"]
+```
+
+| What | How |
+| :--- | :--- |
+| No host folder, no dotfiles | The defaults change to `folders: {}` and `dotfiles: false`; `"rw"` is refused |
+| No way to root | The user has no `sudo`, and no account has a password |
+| No host, LAN or VPN | A firewall for regular users, containers included. Without it, `10.0.2.2` opens what the host serves on its own `localhost` |
+| No borrowed SSH keys | Agent forwarding is off in the VM's SSH server |
+| Docker without root | Rootless, one per user; ports from 80 up |
+| No connectors of your accounts | Mail, files, chat and cloud connectors that come with the Claude and Codex logins are off, in files only root changes. MCP servers added in the VM still work |
+
+It also installs `gh`, what the sandboxes of Claude Code and Codex need, and
+[mise](https://mise.jdx.dev/), which manages the language versions with no root.
+Node and Go come by default ([`provision/agents.sh`](provision/agents.sh)); a
+project's `mise.toml` or `.nvmrc` wins. Versions newer than 14 days wait. For
+another tool, inside the VM:
+
+```bash
+mise use java@temurin-25       # this project, written to its mise.toml
+mise use -g java@temurin-25    # every folder (undo: mise unuse -g java)
+```
+
+```bash
+vagrant up agents-vm                                      # creates and checks it
+ssh user@192.168.56.14                                    # daily use, no sudo
+vagrant ssh agents-vm                                     # administration, with sudo
+vagrant provision agents-vm --provision-with check-agents # checks the isolation again
+```
+
+The check runs on every boot, and `vagrant up` fails if the VM is not isolated.
+To install a package, use `vagrant ssh agents-vm -c 'sudo apt-get install <package>'`.
+
+What is left: the agents have internet access and can read and send out
+everything in the VM, logins included. Give the VM its own credentials, with the
+least access that works, and never the host's.
+
+To undo, remove `agents: true` and recreate the VM (`vagrant destroy agents-vm`,
+then `vagrant up agents-vm`): push your work first, the disk is deleted.
 
 ## Customization (`Vagrantfile`)
 
