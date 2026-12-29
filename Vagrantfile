@@ -149,12 +149,15 @@ end
 #   }
 #
 # Options: ip, hostname, display_name, cpus, memory, disk, autostart, folders,
-# dotfiles. `folders` says which host folders the VM sees, and how:
+# dotfiles, agents. `folders` says which host folders the VM sees, and how:
 #
 #   "app-c" => { ip: "192.168.56.13", folders: { "~/repos/app-c" => "ro" }, dotfiles: false },
 #
 # "rw" is a normal Vagrant share. "ro" is enforced by VirtualBox on the host, so
 # not even root in the VM can write to it. {} shares nothing.
+#
+# `agents: true` prepares the VM for AI agents (provision/agents.sh): nothing
+# shared by default, no way to root, no private network, rootless Docker.
 DEFAULT_FOLDERS = { "~/repos" => "rw" }
 MACHINES = { VM_NAME => {} } unless defined?(MACHINES)
 MULTI_MACHINE = !(MACHINES.size == 1 && MACHINES.key?(VM_NAME))
@@ -179,8 +182,14 @@ def machine_folders(name, folders)
 end
 
 def machine_settings(name, opts)
-  unknown = opts.keys - %i[ip hostname display_name cpus memory disk autostart folders dotfiles]
+  unknown = opts.keys - %i[ip hostname display_name cpus memory disk autostart folders dotfiles agents]
   raise "MACHINES[#{name.inspect}]: unknown option(s) #{unknown.join(', ')}" unless unknown.empty?
+
+  agents = opts.fetch(:agents, false)
+  folders = machine_folders(name, opts.fetch(:folders, agents ? {} : DEFAULT_FOLDERS))
+  if agents && folders.any? { |f| f[:mode] == "rw" }
+    raise "MACHINES[#{name.inspect}]: a VM for agents can't write to host folders, use \"ro\" or none"
+  end
 
   {
     ip:           opts.fetch(:ip, NETWORK_MODE == "public_static" ? VM_BRIDGED_IP : VM_PRIVATE_IP),
@@ -192,8 +201,9 @@ def machine_settings(name, opts)
     disk:         opts.fetch(:disk, DISK_SIZE),
     # With several VMs, a bare `vagrant up` starts none: name the one you want
     autostart:    opts.fetch(:autostart, !MULTI_MACHINE),
-    folders:      machine_folders(name, opts.fetch(:folders, DEFAULT_FOLDERS)),
-    dotfiles:     DOTFILES_FROM_HOST && opts.fetch(:dotfiles, true),
+    folders:      folders,
+    dotfiles:     DOTFILES_FROM_HOST && opts.fetch(:dotfiles, !agents),
+    agents:       agents,
   }
 end
 
@@ -222,7 +232,8 @@ MACHINE_SETTINGS.each do |name, m|
   puts "  #{name}: #{ip}, hostname #{m[:hostname]}, #{m[:cpus]} CPUs, #{m[:memory]} MB, disk #{m[:disk]}" \
        "#{m[:autostart] ? '' : ', starts only by name'}"
   shares = m[:folders].map { |f| "#{f[:host]} (#{f[:mode]})" }
-  puts "    folders: #{shares.empty? ? 'none' : shares.join(', ')}; dotfiles: #{m[:dotfiles] ? 'on' : 'off'}"
+  puts "    folders: #{shares.empty? ? 'none' : shares.join(', ')}; dotfiles: #{m[:dotfiles] ? 'on' : 'off'}" \
+       "#{m[:agents] ? '; agents: isolated' : ''}"
 end
 puts "=============================================================================="
 
@@ -351,6 +362,13 @@ Vagrant.configure("2") do |config|
             fi
           done
         SHELL
+      end
+
+      # After the common provisioner, which creates USERNAME with a password and sudo: this takes both away.
+      # The check runs on every boot, and fails `vagrant up` when the VM is not isolated.
+      if m[:agents]
+        host.vm.provision "agents", type: "shell", path: "provision/agents.sh", args: [USERNAME]
+        host.vm.provision "check-agents", type: "shell", run: "always", path: "provision/check-agents.sh", args: [USERNAME]
       end
     end
   end
