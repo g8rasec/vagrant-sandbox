@@ -395,6 +395,12 @@ Vagrant.configure("2") do |config|
       echo "Using apt mirror #{APT_MIRROR}..."
       sudo sed -i -E 's#^URIs: http://([a-z]+\\.)?archive\\.ubuntu\\.com/ubuntu/?$#URIs: #{APT_MIRROR}#' /etc/apt/sources.list.d/ubuntu.sources
     fi
+    # On the first boot, Ubuntu itself may still be using apt: wait up to 5 minutes for it
+    cloud-init status --wait >/dev/null 2>&1 || true
+    for _ in $(seq 1 100); do
+      sudo fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break
+      sleep 3
+    done
     echo "Installing bootstrap packages..."
     # Stop here if this fails: the user's login shell is zsh, and every later step
     # runs as that user, so going on only piles up "zsh: command not found" errors.
