@@ -149,7 +149,7 @@ end
 #   }
 #
 # Options: ip, hostname, display_name, cpus, memory, disk, autostart, folders,
-# dotfiles, agents. `folders` says which host folders the VM sees, and how:
+# dotfiles, agents, allow, ssh_port. `folders` says which host folders the VM sees, and how:
 #
 #   "app-c" => { ip: "192.168.56.13", folders: { "~/repos/app-c" => "ro" }, dotfiles: false },
 #
@@ -158,6 +158,10 @@ end
 #
 # `agents: true` prepares the VM for AI agents (provision/agents.sh): nothing
 # shared by default, no way to root, no private network, rootless Docker.
+# `allow: ["10.1.2.3:22"]` opens single private addresses to it, one port each.
+#
+# `ssh_port: 2230` takes the VM off the network chosen in NETWORK_MODE: it has no
+# address of its own, and SSH answers only on the host's 127.0.0.1:2230.
 DEFAULT_FOLDERS = { "~/repos" => "rw" }
 MACHINES = { VM_NAME => {} } unless defined?(MACHINES)
 MULTI_MACHINE = !(MACHINES.size == 1 && MACHINES.key?(VM_NAME))
@@ -181,8 +185,20 @@ def machine_folders(name, folders)
   list
 end
 
+# Single addresses only: a range would open the network that `agents` closes. VirtualBox's NAT network is the
+# host itself, and so is any loopback address.
+def machine_allow(name, list)
+  list.each do |entry|
+    label = "MACHINES[#{name.inspect}] allow #{entry.inspect}"
+    ip, port = entry.to_s.match(/\A(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})\z/)&.captures
+    raise "#{label}: use \"<IPv4 address>:<port>\"" unless ip
+    raise "#{label}: not a valid address or port" unless ip.split(".").all? { |n| n.to_i <= 255 } && port.to_i.between?(1, 65_535)
+    raise "#{label}: that is the host" if ip.start_with?("10.0.2.", "127.", "0.")
+  end
+end
+
 def machine_settings(name, opts)
-  unknown = opts.keys - %i[ip hostname display_name cpus memory disk autostart folders dotfiles agents]
+  unknown = opts.keys - %i[ip hostname display_name cpus memory disk autostart folders dotfiles agents allow ssh_port]
   raise "MACHINES[#{name.inspect}]: unknown option(s) #{unknown.join(', ')}" unless unknown.empty?
 
   agents = opts.fetch(:agents, false)
@@ -191,8 +207,19 @@ def machine_settings(name, opts)
     raise "MACHINES[#{name.inspect}]: a VM for agents can't write to host folders, use \"ro\" or none"
   end
 
+  allow = machine_allow(name, opts.fetch(:allow, []))
+  raise "MACHINES[#{name.inspect}]: allow only makes sense with agents: true" if allow.any? && !agents
+
+  ssh_port = opts[:ssh_port]
+  unless ssh_port.nil? || (ssh_port.is_a?(Integer) && ssh_port.between?(1024, 65_535))
+    raise "MACHINES[#{name.inspect}]: ssh_port must be a number from 1024 to 65535"
+  end
+  raise "MACHINES[#{name.inspect}]: use ip or ssh_port, not both" if ssh_port && opts[:ip]
+
   {
-    ip:           opts.fetch(:ip, NETWORK_MODE == "public_static" ? VM_BRIDGED_IP : VM_PRIVATE_IP),
+    allow:        allow,
+    ssh_port:     ssh_port,
+    ip:           ssh_port ? nil : opts.fetch(:ip, NETWORK_MODE == "public_static" ? VM_BRIDGED_IP : VM_PRIVATE_IP),
     # Hostnames can't hold "_" or ".", the names often can
     hostname:     opts.fetch(:hostname, MULTI_MACHINE ? name.downcase.gsub(/[^a-z0-9-]+/, "-") : HOSTNAME),
     display_name: opts.fetch(:display_name, defined?(VM_DISPLAY_NAME) && !MULTI_MACHINE ? VM_DISPLAY_NAME : nil),
@@ -209,7 +236,7 @@ end
 
 MACHINE_SETTINGS = MACHINES.to_h { |name, opts| [name, machine_settings(name, opts)] }
 
-ips = MACHINE_SETTINGS.values.map { |m| m[:ip] }
+ips = MACHINE_SETTINGS.values.map { |m| m[:ip] }.compact
 if NETWORK_MODE != "public_dhcp" && ips.uniq.size != ips.size
   raise "Two machines share an IP (#{ips.tally.select { |_, n| n > 1 }.keys.join(', ')}): give each its own ip."
 end
@@ -228,12 +255,15 @@ if NETWORK_MODE.start_with?("public")
   puts "  GATEWAY_NETWORK:  #{GATEWAY_NETWORK}"
 end
 MACHINE_SETTINGS.each do |name, m|
-  ip = NETWORK_MODE == "public_dhcp" ? "DHCP (Dynamic)" : m[:ip]
+  ip = if m[:ssh_port] then "127.0.0.1:#{m[:ssh_port]} (SSH only)"
+       else NETWORK_MODE == "public_dhcp" ? "DHCP (Dynamic)" : m[:ip]
+       end
   puts "  #{name}: #{ip}, hostname #{m[:hostname]}, #{m[:cpus]} CPUs, #{m[:memory]} MB, disk #{m[:disk]}" \
        "#{m[:autostart] ? '' : ', starts only by name'}"
   shares = m[:folders].map { |f| "#{f[:host]} (#{f[:mode]})" }
   puts "    folders: #{shares.empty? ? 'none' : shares.join(', ')}; dotfiles: #{m[:dotfiles] ? 'on' : 'off'}" \
-       "#{m[:agents] ? '; agents: isolated' : ''}"
+       "#{m[:agents] ? '; agents: isolated' : ''}" \
+       "#{m[:allow].any? ? ", except #{m[:allow].join(', ')}" : ''}"
 end
 puts "=============================================================================="
 
@@ -278,7 +308,9 @@ Vagrant.configure("2") do |config|
     end
 
       # Apply network configuration based on mode
-      case NETWORK_MODE
+      case m[:ssh_port] ? "ssh_only" : NETWORK_MODE
+      when "ssh_only"
+        host.vm.network "forwarded_port", id: "user-ssh", guest: 22, host: m[:ssh_port], host_ip: "127.0.0.1"
       when "private"
         puts "Configuring private network (Host-Only) with IP: #{m[:ip]}"
         host.vm.network "private_network", ip: m[:ip]
@@ -367,8 +399,9 @@ Vagrant.configure("2") do |config|
       # After the common provisioner, which creates USERNAME with a password and sudo: this takes both away.
       # The check runs on every boot, and fails `vagrant up` when the VM is not isolated.
       if m[:agents]
-        host.vm.provision "agents", type: "shell", path: "provision/agents.sh", args: [USERNAME]
-        host.vm.provision "check-agents", type: "shell", run: "always", path: "provision/check-agents.sh", args: [USERNAME]
+        host.vm.provision "agents", type: "shell", path: "provision/agents.sh", args: [USERNAME, *m[:allow]]
+        host.vm.provision "check-agents", type: "shell", run: "always", path: "provision/check-agents.sh",
+                                             args: [USERNAME, *m[:allow]]
       end
     end
   end

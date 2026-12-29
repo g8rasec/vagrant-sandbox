@@ -168,6 +168,8 @@ MACHINES = {
 | `folders` | `{ "~/repos" => "rw" }`: the host folders the VM sees |
 | `dotfiles` | `true` (when `USE_DOTFILES` is on); `false` for a plain VM |
 | `agents` | `false`; `true` isolates the VM for [AI agents](#a-vm-for-ai-agents) |
+| `allow` | `[]`; with `agents`, the [private addresses it may still reach](#one-private-address-and-no-more) |
+| `ssh_port` | none; a port of the host's `127.0.0.1` for SSH, instead of an `ip` |
 
 ```bash
 vagrant status                 # every VM and its state
@@ -277,6 +279,32 @@ vagrant provision agents-vm --provision-with check-agents # checks the isolation
 
 The check runs on every boot, and `vagrant up` fails if the VM is not isolated.
 To install a package, use `vagrant ssh agents-vm -c 'sudo apt-get install <package>'`.
+
+#### One private address and no more
+
+When the work needs something inside a private network, such as a Git server
+behind the host's VPN, list it. Each entry is one IPv4 address and one TCP port;
+ranges and the host itself are refused:
+
+```ruby
+"agents-vm" => { memory: "8192", agents: true, allow: ["10.1.2.3:22"], ssh_port: 2230 },
+```
+
+The VM reaches it only while the host does. Put the real addresses only in
+`Vagrantfile.local`. To change the list:
+`vagrant provision agents-vm --provision-with agents,check-agents`.
+
+`ssh_port` keeps the VM off the host's network: it gets no address, and SSH
+answers only on the host's `127.0.0.1`. From another computer, go through the
+host:
+
+```text
+Host agents-vm
+    HostName 127.0.0.1
+    Port 2230
+    User user
+    ProxyJump the-host
+```
 
 What is left: the agents have internet access and can read and send out
 everything in the VM, logins included. Give the VM its own credentials, with the

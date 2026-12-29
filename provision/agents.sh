@@ -5,9 +5,15 @@
 # Run from the host: vagrant provision <name> --provision-with agents
 # Undo: remove `agents: true` and recreate the VM (vagrant destroy <name> && vagrant up <name>).
 set -euo pipefail
-user=${1:?usage: agents.sh <user>}
+user=${1:?usage: agents.sh <user> [<IPv4 address>:<port>...]}
+shift
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 uid=$(id -u "$user")
+# Private addresses the user may reach, one port each (MACHINES option `allow`, which validates them).
+allowed=
+for entry in "$@"; do
+  allowed+="    meta skuid >= 1000 ip daddr ${entry%:*} tcp dport ${entry##*:} accept"$'\n'
+done
 
 # mise installs and switches the language versions (Node, Go, JDK...), with no root.
 MISE_VERSION=2026.12.9
@@ -43,7 +49,7 @@ apt-get install -y -qq -o DPkg::Lock::Timeout=300 nftables bubblewrap socat fzf 
 # network. The host is one of those addresses: through VirtualBox's NAT, 10.0.2.2 opens even what the host
 # serves on its own localhost. Replies to connections made from the host pass, and names still resolve
 # (systemd-resolved asks for them).
-cat >/etc/nftables.conf <<'CONF'
+cat >/etc/nftables.conf <<CONF
 #!/usr/sbin/nft -f
 flush ruleset
 table inet agents {
@@ -51,7 +57,7 @@ table inet agents {
     type filter hook output priority 0; policy accept;
     ct state established,related accept
     oifname "lo" accept
-    meta skuid >= 1000 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } reject with icmpx type admin-prohibited
+${allowed}    meta skuid >= 1000 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } reject with icmpx type admin-prohibited
     meta skuid >= 1000 ip6 daddr { fc00::/7, fe80::/10 } reject with icmpx type admin-prohibited
   }
 }
