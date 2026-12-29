@@ -35,7 +35,7 @@ systemctl restart ssh
 systemctl mask docker.service docker.socket containerd.service 2>/dev/null
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq -o DPkg::Lock::Timeout=300 nftables bubblewrap socat docker.io docker-compose-v2 \
+apt-get install -y -qq -o DPkg::Lock::Timeout=300 nftables bubblewrap socat fzf docker.io docker-compose-v2 \
   docker-buildx rootlesskit slirp4netns uidmap dbus-user-session git gh jq ripgrep build-essential xz-utils \
   unattended-upgrades
 
